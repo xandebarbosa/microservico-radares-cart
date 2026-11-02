@@ -159,13 +159,8 @@ public class RadarsService {
      * ✅ Lista as ultimas passagens registradas
      */
     public List<RadarsDTO> buscarUltimos(int limite) {
-        //Ordena para pegar as passagens mais recentes
-        Pageable pageable = PageRequest.of(0, limite,
-                Sort.by(Sort.Direction.DESC, "data", "hora"));
-
-        Page<Radars> pagina = radarsRepository.findAll(pageable);
-
-        return pagina.getContent().stream()
+        List<Radars> ultimos = radarsRepository.findUltimosRegistros(limite);
+        return ultimos.stream()
                 .map(this::converterParaDTO)
                 .collect(Collectors.toList());
     }

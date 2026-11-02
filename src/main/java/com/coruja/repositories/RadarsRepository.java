@@ -144,5 +144,8 @@ public interface RadarsRepository extends JpaRepository<Radars, Long>, JpaSpecif
         ORDER BY sentido
         """, nativeQuery = true)
     List<String> findDistinctSentidosOtimizado();
+
+    @Query(value = "SELECT * FROM radars_cart ORDER BY data DESC, hora DESC LIMIT :limite", nativeQuery = true)
+    List<Radars> findUltimosRegistros(@Param("limite") int limite);
     
 }

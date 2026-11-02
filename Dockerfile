@@ -25,6 +25,9 @@ FROM eclipse-temurin:21-jre-alpine
 WORKDIR /app
 VOLUME /tmp
 
+# Instalação do curl para suporte ao healthcheck no Alpine Linux
+RUN apk add --no-cache curl
+
 # Criação de um grupo e usuário sem privilégios (non-root) para segurança
 RUN addgroup -S spring && adduser -S spring -G spring
 USER spring:spring

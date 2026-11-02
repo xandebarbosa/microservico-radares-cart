@@ -8,16 +8,20 @@ services:
   # ===============================================================
   microservico-radar-cart:
     container_name: microservico-radares-cart
-    # Em vez de 'image', usamos 'build' para construir a partir do nosso Dockerfile
     build:
-      context: ../microservico-radares-cart # Caminho relativo para a pasta do projeto
+      context: .
     user: "1000:1000"
     ports:
-      - "8085:8085" # Expõe a porta do serviço para a sua máquina
+      - "8085:8085"
     environment:
       - SPRING_PROFILES_ACTIVE=prod
+      - SPRING_CONFIG_IMPORT=optional:configserver:http://config-server:8888
       - POSTGRES_USER=${POSTGRES_USER}
       - POSTGRES_PASSWORD=${POSTGRES_PASSWORD}
+      - SPRING_RABBITMQ_HOST=rabbitmq
+      - SPRING_RABBITMQ_PORT=5672
+      - SPRING_RABBITMQ_USERNAME=${RABBITMQ_USER}
+      - SPRING_RABBITMQ_PASSWORD=${RABBITMQ_PASSWORD}
       - RABBITMQ_USER=${RABBITMQ_USER}
       - RABBITMQ_PASSWORD=${RABBITMQ_PASSWORD}
       - rabbitmq.exchange.name=radares_exchange
@@ -29,14 +33,20 @@ services:
       - LOCAL_DIRECTORY=/app/downloads
       - LANG=C.UTF-8
       - LC_ALL=C.UTF-8
+      - TZ=America/Sao_Paulo
       - EUREKA_CLIENT_SERVICEURL_DEFAULTZONE=http://eureka-server:8761/eureka/
+      - EUREKA_CLIENT_SERVICE_URL_DEFAULTZONE=http://eureka-server:8761/eureka/
+      - eureka.client.serviceUrl.defaultZone=http://eureka-server:8761/eureka/
+      - eureka.instance.preferIpAddress=true
+      - EUREKA_CLIENT_REGISTER_WITH_EUREKA=true
+      - EUREKA_CLIENT_FETCH_REGISTRY=true
     networks:
       - radares-net
     volumes:
       - /mnt/data/docker-volumes/radares_project/downloads/cart:/app/downloads
     restart: unless-stopped
     healthcheck:
-      test: [ "CMD", "curl", "-f", "http://localhost:8085/actuator/health" ]
+      test: [ "CMD-SHELL", "curl -f http://localhost:8085/actuator/health || wget -qO- http://localhost:8085/actuator/health || exit 1" ]
       interval: 30s
       timeout: 10s
       retries: 3
@@ -44,5 +54,5 @@ services:
 
 volumes:
   postgres-cart-data:
-  pgadmin-data: # <-- Adicionar o novo volume aqui
+  pgadmin-data:
   es-data:
