@@ -88,7 +88,7 @@ public class FtpService {
     private static final DateTimeFormatter DATE_LINE_FORMAT = DateTimeFormatter.ofPattern("yyyy-MM-dd");
     private static final DateTimeFormatter TIME_LINE_FORMAT = DateTimeFormatter.ofPattern("HH:mm:ss[.SSS]");
 
-    @Scheduled(fixedRateString = "${ftp.schedule.rate.ms}")
+    @Scheduled(fixedDelayString = "${ftp.schedule.rate.ms}")
     public void processarFtp() {
         lastExecutionTime = LocalDateTime.now();
         log.debug("Iniciando verificação de arquivos no FTP às {}...", lastExecutionTime);
@@ -133,16 +133,22 @@ public class FtpService {
                 return;
             }
 
-            Map<String, LocalizacaoRadar> mapaLocalizacao = carregarMapaLocalizacao();
+            // Carrega os dois índices de localização em memória (uma vez por ciclo):
+            // - por praça (match primário)
+            // - por rodovia+km normalizados (fallback, mesma regra do LocalizacaoScheduler)
+            Map<String, LocalizacaoRadar> mapaPorPraca = carregarMapaLocalizacaoPorPraca();
+            Map<String, LocalizacaoRadar> mapaPorRodoviaKm = carregarMapaLocalizacaoPorRodoviaKm();
             Map<String, Set<String>> descobertasDoLote = new HashMap<>();
             List<Radars> todosOsRadares = new ArrayList<>();
 
-            // Pré-carrega APENAS os dados de HOJE para evitar duplicatas rapidamente em memória
-            Set<String> hashesSalvosHoje = radarsService.buscarHashesPorData(LocalDate.now());
+            // Dedup apenas DENTRO do lote atual. A unicidade definitiva é garantida
+            // pela constraint uk_radar_passagem + "ON CONFLICT DO NOTHING" no insert,
+            // então não é mais necessário carregar os hashes do dia do banco.
+            Set<String> hashesDoLote = new HashSet<>();
 
             for (String nomeArquivo : arquivosParaProcessar) {
                 baixarArquivo(ftpClient, nomeArquivo, localPath).ifPresent(arquivoLocal -> {
-                    todosOsRadares.addAll(processarArquivo(arquivoLocal, mapaLocalizacao, descobertasDoLote, hashesSalvosHoje));
+                    todosOsRadares.addAll(processarArquivo(arquivoLocal, mapaPorPraca, mapaPorRodoviaKm, descobertasDoLote, hashesDoLote));
 
                     if (nomeArquivo.contains(dataHojeStr)) {
                         try {
@@ -180,15 +186,17 @@ public class FtpService {
         }
     }
 
-    @Transactional
+    // Método sem escrita no banco: o @Transactional anterior era inócuo (self-invocation
+    // pelo lambda do mesmo bean nunca passa pelo proxy do Spring), então foi removido.
     public List<Radars> processarArquivo(Path arquivoLocal,
-                                         Map<String, LocalizacaoRadar> mapaLocalizacao,
+                                         Map<String, LocalizacaoRadar> mapaPorPraca,
+                                         Map<String, LocalizacaoRadar> mapaPorRodoviaKm,
                                          Map<String, Set<String>> acumuladorDescobertas,
-                                         Set<String> hashesSalvosHoje) {
+                                         Set<String> hashesDoLote) {
         // try-with-resources garante que o arquivo não fique "preso" na memória/disco do Windows/Linux
         try (Stream<String> lines = Files.lines(arquivoLocal, StandardCharsets.ISO_8859_1)) {
             return lines
-                    .map(linha -> parseLineWithRegex(linha, mapaLocalizacao, acumuladorDescobertas, hashesSalvosHoje))
+                    .map(linha -> parseLineWithRegex(linha, mapaPorPraca, mapaPorRodoviaKm, acumuladorDescobertas, hashesDoLote))
                     .filter(Objects::nonNull)
                     .collect(Collectors.toList());
         } catch (IOException e) {
@@ -198,9 +206,10 @@ public class FtpService {
     }
 
     private Radars parseLineWithRegex(String linha,
-                                      Map<String, LocalizacaoRadar> mapaLocalizacao,
+                                      Map<String, LocalizacaoRadar> mapaPorPraca,
+                                      Map<String, LocalizacaoRadar> mapaPorRodoviaKm,
                                       Map<String, Set<String>> acumuladorDescobertas,
-                                      Set<String> hashesSalvosHoje) {
+                                      Set<String> hashesDoLote) {
 
         if (linha.trim().isEmpty() || linha.contains("Data_Transação") || linha.startsWith("Changed database") || linha.matches("[-\\s]+") || linha.matches("\\(\\d+ rows affected\\)")) {
             return null;
@@ -240,20 +249,24 @@ public class FtpService {
                 praca = String.join(" ", Arrays.copyOf(partesPraca, partesPraca.length - 1));
             }
 
-            // 2. DEPOIS: Verificação de Duplicidade usando a 'praca' já limpa!
-            if (data.isEqual(LocalDate.now())) {
-                // Agora o hash fica perfeito (ex: CUM390812:57:51Ourinhos 03)
-                String hashDaLinha = placa + horaStr + praca;
-
-                if (hashesSalvosHoje.contains(hashDaLinha)) {
-                    return null; // Linha repetida, pula silenciosamente!
-                }
-
-                hashesSalvosHoje.add(hashDaLinha);
+            // 2. DEPOIS: Dedup apenas dentro do lote atual (evita inserts redundantes
+            // do mesmo arquivo/ciclo). A unicidade definitiva é garantida pela
+            // constraint uk_radar_passagem + "ON CONFLICT DO NOTHING" no insert.
+            String hashDaLinha = placa + horaStr + praca;
+            if (!hashesDoLote.add(hashDaLinha)) {
+                return null; // Linha repetida dentro do lote, pula silenciosamente.
             }
 
             LocalTime hora = LocalTime.parse(horaStr, TIME_LINE_FORMAT);
-            LocalizacaoRadar localizacaoDoRadar = mapaLocalizacao.get(normalizeKey(praca));
+
+            // Resolução de localização em memória:
+            // 1º) por praça (match primário); 2º) fallback por rodovia+km normalizados
+            // (mesma regra do LocalizacaoScheduler), para o dado já nascer vinculado
+            // e ficar fresco no geo-search sem depender do scheduler.
+            LocalizacaoRadar localizacaoDoRadar = mapaPorPraca.get(normalizeKey(praca));
+            if (localizacaoDoRadar == null) {
+                localizacaoDoRadar = mapaPorRodoviaKm.get(chaveRodoviaKm(rodovia, km));
+            }
 
             if (acumuladorDescobertas != null) {
                 acumuladorDescobertas.computeIfAbsent(rodovia, k -> new HashSet<>()).add(km);
@@ -277,9 +290,12 @@ public class FtpService {
         return PLACA_MERCOSUL_PATTERN.matcher(placa).matches();
     }
 
-    private Map<String, LocalizacaoRadar> carregarMapaLocalizacao() {
+    /**
+     * Índice de localizações por praça (match primário na ingestão).
+     */
+    private Map<String, LocalizacaoRadar> carregarMapaLocalizacaoPorPraca() {
         try {
-            log.debug("🗺️ Carregando cache de localizações do banco...");
+            log.debug("🗺️ Carregando índice de localizações por praça...");
             List<LocalizacaoRadar> todasLocs = localizacaoRepository.findAll();
             Map<String, LocalizacaoRadar> map = new HashMap<>();
 
@@ -290,13 +306,48 @@ public class FtpService {
             }
             return map;
         } catch (Exception e) {
-            log.error("❌ Erro ao carregar cache de localizações: {}", e.getMessage());
+            log.error("❌ Erro ao carregar índice de localizações por praça: {}", e.getMessage());
+            return new HashMap<>();
+        }
+    }
+
+    /**
+     * Índice de localizações por rodovia+km normalizados (fallback na ingestão).
+     * Usa a MESMA regra do LocalizacaoScheduler: rodovia sem hífen e km antes do '+'.
+     */
+    private Map<String, LocalizacaoRadar> carregarMapaLocalizacaoPorRodoviaKm() {
+        try {
+            log.debug("🗺️ Carregando índice de localizações por rodovia+km...");
+            List<LocalizacaoRadar> todasLocs = localizacaoRepository.findAll();
+            Map<String, LocalizacaoRadar> map = new HashMap<>();
+
+            for (LocalizacaoRadar loc : todasLocs) {
+                if (loc.getRodovia() != null && loc.getKm() != null) {
+                    // putIfAbsent: mantém o primeiro match em caso de chave duplicada
+                    map.putIfAbsent(chaveRodoviaKm(loc.getRodovia(), loc.getKm()), loc);
+                }
+            }
+            return map;
+        } catch (Exception e) {
+            log.error("❌ Erro ao carregar índice de localizações por rodovia+km: {}", e.getMessage());
             return new HashMap<>();
         }
     }
 
     private String normalizeKey(String input) {
         return input == null ? "" : input.trim().toUpperCase();
+    }
+
+    /**
+     * Gera a chave de match rodovia+km equivalente ao SQL do LocalizacaoScheduler:
+     * REPLACE(TRIM(UPPER(rodovia)),'-','') + '|' + SPLIT_PART(TRIM(km),'+',1).
+     */
+    private String chaveRodoviaKm(String rodovia, String km) {
+        String rod = rodovia == null ? "" : rodovia.trim().toUpperCase().replace("-", "");
+        String kmBruto = km == null ? "" : km.trim();
+        int sep = kmBruto.indexOf('+');
+        String kmBase = (sep >= 0) ? kmBruto.substring(0, sep) : kmBruto;
+        return rod + "|" + kmBase.trim();
     }
 
     private void conectarFTP(FTPClient ftpClient) throws IOException {
